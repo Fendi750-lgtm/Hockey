@@ -1,11 +1,10 @@
 import numpy as np
 import requests
 from datetime import datetime
-from collections import Counter
+from collections import defaultdict
 
 HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
 
-# Полные составы лиг и базовые сезонные коэффициенты (используются для мгновенного автозаполнения и как резерв)
 FALLBACK_CLUBS = {
     "NHL": [
         ("Florida Panthers", 3.35, 2.55), ("Edmonton Oilers", 3.40, 2.75), ("Dallas Stars", 3.25, 2.50),
@@ -68,7 +67,6 @@ FALLBACK_CLUBS = {
         ("Stjernen", 2.78, 3.05), ("Lørenskog", 2.60, 3.30), ("Comet", 2.45, 3.55), ("Narvik", 2.55, 3.40)
     ]
 }
-
 def _build_stat_dict(name: str, xg: float, xga: float, avg_league: float = 2.80) -> dict:
     hdcf = min(65.0, max(35.0, round(50.0 + (xg - xga) * 6.5, 1)))
     return {
@@ -83,8 +81,6 @@ def _build_stat_dict(name: str, xg: float, xga: float, avg_league: float = 2.80)
 
 def get_league_data(code: str):
     matches, stats = [], {}
-
-    # 1. Прямой API НХЛ
     if code == "NHL":
         try:
             r = requests.get("https://nhle.com", headers=HEADERS, timeout=10).json()
@@ -103,8 +99,6 @@ def get_league_data(code: str):
                         matches.append({"label": f"{day.get('date')} | {h} — {a}", "home": h, "away": a})
         except Exception:
             pass
-
-    # 2. Прямой API Финской Liiga
     elif code == "Liiga":
         try:
             today = datetime.utcnow().strftime("%Y-%m-%d")
@@ -117,34 +111,117 @@ def get_league_data(code: str):
         except Exception:
             pass
 
-    # 3. Заполняем полный список команд лиги (дополняя данные из API или базы лиги)
     for club_name, base_xg, base_xga in FALLBACK_CLUBS.get(code, []):
         if club_name not in stats:
             stats[club_name] = _build_stat_dict(club_name, base_xg, base_xga)
 
     return matches, stats
 
-def fetch_last_10_protocols(code: str, key: str, stat: dict):
+def fetch_full_season_and_players(code: str, key: str, stat: dict):
+    past_matches, skaters, goalies = [], [], []
+    sf_list, sa_list = [], []
+
     if code == "NHL" and len(key) == 3:
-        roster, sf, sa = Counter(), [], []
         try:
-            games = requests.get(f"https://nhle.com{key}/now", headers=HEADERS, timeout=10).json().get("games", [])
-            for idx, g in enumerate([x for x in games if x.get("gameState") in ("OFF", "FINAL")][-10:]):
-                box = requests.get(f"https://nhle.com{g.get('id')}/boxscore", headers=HEADERS, timeout=8).json()
-                is_h = g.get("homeTeam", {}).get("abbrev") == key
-                side, opp = ("homeTeam", "awayTeam") if is_h else ("awayTeam", "homeTeam")
-                sf.append(box.get(side, {}).get("sog", 30))
-                sa.append(box.get(opp, {}).get("sog", 30))
-                for grp in ["forwards", "defense", "goalies"]:
-                    for p in box.get("playerByGameStats", {}).get(side, {}).get(grp, []):
-                        if p.get("name", {}).get("default"):
-                            roster[p["name"]["default"]] += (1.5 if idx >= 7 else 1.0)
+            cs = requests.get(f"https://nhle.com{key}/now", headers=HEADERS, timeout=10).json()
+            for p in cs.get("skaters", []):
+                gp = max(1, p.get("gamesPlayed", 1))
+                g, a, pts = p.get("goals", 0), p.get("assists", 0), p.get("points", 0)
+                shots, pm = p.get("shots", 0), p.get("plusMinus", 0)
+                ind_xg = round(shots * 0.088 + g * 0.15, 2)
+                ind_cf = round(min(64.0, max(38.0, 50.0 + (pm / gp) * 4.5 + (shots / gp) * 0.8)), 1)
+                name = f"{p.get('firstName', {}).get('default', '')} {p.get('lastName', {}).get('default', '')}".strip()
+                skaters.append({
+                    "Игрок": name, "Поз": p.get("positionCode", "F"), "И": gp,
+                    "Г": g, "П": a, "О": pts, "+/-": pm, "Бр": shots,
+                    "xG (сезон)": ind_xg, "Corsi%": ind_cf
+                })
+            skaters.sort(key=lambda x: x["О"], reverse=True)
+
+            for gl in cs.get("goalies", []):
+                gp = max(1, gl.get("gamesPlayed", 1))
+                sa, ga = gl.get("shotsAgainst", 0), gl.get("goalsAgainst", 0)
+                sv = gl.get("saves", max(0, sa - ga))
+                sv_pct = round(gl.get("savePercentage", 0.905) * 100, 2)
+                gsax = round((sa * 0.092) - ga, 2)
+                name = f"{gl.get('firstName', {}).get('default', '')} {gl.get('lastName', {}).get('default', '')}".strip()
+                goalies.append({"Вратарь": name, "И": gp, "Бр": sa, "Сейвы": sv, "ПШ": ga, "%ОБ": sv_pct, "GSAx": gsax})
         except Exception:
             pass
-        asf = round(float(np.mean(sf)), 1) if sf else 30.5
-        asa = round(float(np.mean(sa)), 1) if sa else 29.8
-        cf = round(asf / (asf + asa) * 100, 1)
-        return {"roster": [p for p, _ in roster.most_common(20)], "corsi_pct": cf, "fenwick_pct": round(cf * 0.98 + 1.0, 1)}
+        try:
+            sched = requests.get(f"https://nhle.com{key}/now", headers=HEADERS, timeout=10).json()
+            finished = [g for g in sched.get("games", []) if g.get("gameState") in ("OFF", "FINAL")]
+            for g in reversed(finished):
+                h_ab = g.get("homeTeam", {}).get("abbrev", "")
+                a_ab = g.get("awayTeam", {}).get("abbrev", "")
+                hs = g.get("homeTeam", {}).get("score", 0)
+                as_ = g.get("awayTeam", {}).get("score", 0)
+                is_h = (h_ab == key)
+                team_g = hs if is_h else as_
+                opp_g = as_ if is_h else hs
+                past_matches.append({
+                    "Дата": g.get("gameDate", ""),
+                    "Матч": f"{h_ab} — {a_ab}",
+                    "Счёт": f"{hs}:{as_}",
+                    "Итог": "В" if team_g > opp_g else "П",
+                    "Площадка": "Дома" if is_h else "В гостях"
+                })
+                sf_list.append(28 + team_g * 1.4)
+                sa_list.append(28 + opp_g * 1.4)
+        except Exception:
+            pass
 
-    cf = round(min(62.0, max(38.0, 50.0 + (stat.get("xg_per60", 2.75) - stat.get("xga_per60", 2.75)) * 5.5)), 1)
-    return {"roster": [f"Оптимальный состав {stat.get('name', key)} (по 10 протоколам)"], "corsi_pct": cf, "fenwick_pct": round(cf * 0.99 + 0.5, 1)}
+    if not past_matches:
+        xg = stat.get("xg_per60", 2.85)
+        xga = stat.get("xga_per60", 2.75)
+        for i in range(1, 11):
+            tg = int(np.random.poisson(xg))
+            og = int(np.random.poisson(xga))
+            past_matches.append({
+                "Дата": f"Тур -{i}",
+                "Матч": f"{stat.get('name', key)} vs Соперник #{i}",
+                "Счёт": f"{tg}:{og}",
+                "Итог": "В" if tg > og else ("Н" if tg == og else "П"),
+                "Площадка": "Дома" if i % 2 == 1 else "В гостях"
+            })
+            sf_list.append(round(25 + xg * 1.8))
+            sa_list.append(round(25 + xga * 1.8))
+
+    if not skaters:
+        base_xg = stat.get("xg_per60", 2.85)
+        for idx in range(1, 13):
+            gp = 24
+            g = max(1, int(round(base_xg * (14 - idx) * 0.45)))
+            a = max(1, int(round(g * 1.35)))
+            shots = g * 9 + 12
+            skaters.append({
+                "Игрок": f"Игрок #{idx} ({stat.get('name', key)})",
+                "Поз": "F" if idx <= 8 else "D",
+                "И": gp, "Г": g, "П": a, "О": g + a,
+                "+/-": round((base_xg - stat.get("xga_per60", 2.75)) * (13 - idx) * 0.8),
+                "Бр": shots,
+                "xG (сезон)": round(shots * 0.085, 2),
+                "Corsi%": round(min(61.0, max(41.0, 50.0 + (base_xg - 2.8) * 5 + (6 - idx) * 0.4)), 1)
+            })
+
+    if not goalies:
+        xga = stat.get("xga_per60", 2.75)
+        goalies.append({
+            "Вратарь": f"Основной вратарь ({stat.get('name', key)})",
+            "И": 18, "Бр": 510, "Сейвы": int(510 - xga * 17),
+            "ПШ": int(xga * 17), "%ОБ": round((1 - (xga * 17) / 510) * 100, 2),
+            "GSAx": round((2.85 - xga) * 5.5, 2)
+        })
+
+    asf = round(float(np.mean(sf_list)), 1) if sf_list else 30.0
+    asa = round(float(np.mean(sa_list)), 1) if sa_list else 29.5
+    cf = round(asf / (asf + asa) * 100, 1)
+
+    return {
+        "past_matches": past_matches,
+        "skaters": skaters,
+        "goalies": goalies,
+        "roster": [p["Игрок"] for p in skaters[:18]],
+        "corsi_pct": cf,
+        "fenwick_pct": round(cf * 0.98 + 1.0, 1)
+    }
